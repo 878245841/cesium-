@@ -1,0 +1,165 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Cesium 全球海洋挖方</title>
+    <link
+      rel="stylesheet"
+      href="https://cesium.com/downloads/cesiumjs/releases/1.91/Build/Cesium/Widgets/widgets.css"
+    />
+    <style>
+      html,
+      body,
+      #cesiumContainer {
+        width: 100%;
+        height: 100%;
+        margin: 0;
+        overflow: hidden;
+        font-family: Arial, "Microsoft YaHei", sans-serif;
+      }
+      .toolbar {
+        position: absolute;
+        z-index: 2;
+        top: 16px;
+        left: 16px;
+        display: flex;
+        flex-wrap: wrap;
+        gap: 8px;
+        padding: 10px;
+        border: 1px solid #ffffff35;
+        border-radius: 8px;
+        background: #102431e8;
+        box-shadow: 0 4px 18px #0006;
+      }
+      button {
+        padding: 9px 14px;
+        border: 1px solid #7ba8bb;
+        border-radius: 5px;
+        background: #1e4659;
+        color: #fff;
+        cursor: pointer;
+      }
+      button:hover,
+      button.active {
+        border-color: #6fd7ff;
+        background: #087eaa;
+      }
+      button:disabled {
+        cursor: wait;
+        opacity: 0.6;
+      }
+      #status {
+        flex-basis: 100%;
+        min-height: 18px;
+        color: #e6f4fa;
+        font-size: 13px;
+      }
+      #status.error {
+        color: #ffb5a9;
+      }
+    </style>
+    <script>
+      window.CESIUM_BASE_URL =
+        "https://cesium.com/downloads/cesiumjs/releases/1.91/Build/Cesium/";
+    </script>
+    <script src="https://cesium.com/downloads/cesiumjs/releases/1.91/Build/Cesium/Cesium.js"></script>
+  </head>
+  <body>
+    <div id="cesiumContainer"></div>
+    <div class="toolbar">
+      <button id="imageButton" type="button">海洋挖方</button>
+      <button id="waterButton" type="button">海洋水面挖方</button>
+      <div id="status">正在初始化 Cesium…</div>
+    </div>
+
+    <script type="module">
+      import OceanExcavation from "./OceanExcavation/OceanExcavation.js";
+      import { solideSoilMaterial } from "./OceanExcavation/assets/terrainTextures.js";
+
+      const TOKEN =
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJqdGkiOiI0MDJlNDQ4MS00YzRkLTQ2NzUtYjI3ZC1hY2MwNTI0YTBlMjkiLCJpZCI6MTI4NTkxLCJpYXQiOjE2OTI1MjIzOTZ9.BPWU4Svhxz_O3mdYa3Idq3SdX52n3Gq5ZGxa1DsWTs8";
+      const DATA_PATH = "./OceanExcavation/data";
+      const ASSET_PATH = "./OceanExcavation/assets";
+      const status = document.getElementById("status");
+      const buttons = {
+        image: document.getElementById("imageButton"),
+        water: document.getElementById("waterButton"),
+      };
+
+      let viewer;
+      let ocean;
+      let activeMode = null;
+      let busy = false;
+
+      function setStatus(message, isError = false) {
+        status.textContent = message;
+        status.classList.toggle("error", isError);
+      }
+
+      function renderButtons() {
+        buttons.image.classList.toggle("active", activeMode === "image");
+        buttons.water.classList.toggle("active", activeMode === "water");
+        Object.values(buttons).forEach((button) => {
+          button.disabled = busy;
+        });
+      }
+
+      async function toggleMode(mode) {
+        if (busy || !ocean) return;
+        busy = true;
+        renderButtons();
+        setStatus(mode === "water" ? "正在生成动态水面挖方…" : "正在生成海洋挖方…");
+        try {
+          const enabled = await ocean.setEnabled(true, mode);
+          activeMode = enabled ? mode : null;
+          setStatus(enabled ? "挖方已开启；再次点击当前模式可关闭。" : "海洋挖方已关闭。");
+        } catch (error) {
+          activeMode = null;
+          console.error(error);
+          setStatus(`启动失败：${error && error.message ? error.message : error}`, true);
+        } finally {
+          busy = false;
+          renderButtons();
+        }
+      }
+
+      try {
+        if (!window.Cesium) throw new Error("Cesium CDN 加载失败，请检查网络连接。");
+        Cesium.Ion.defaultAccessToken = TOKEN;
+        viewer = new Cesium.Viewer("cesiumContainer", {
+          animation: false,
+          timeline: false,
+          baseLayerPicker: false,
+          geocoder: false,
+          sceneModePicker: true,
+          navigationHelpButton: false,
+          infoBox: false,
+          selectionIndicator: false,
+          shouldAnimate: true,
+        });
+        viewer.scene.globe.depthTestAgainstTerrain = true;
+        viewer.camera.setView({
+          destination: Cesium.Cartesian3.fromDegrees(145, 18, 22000000),
+        });
+        ocean = new OceanExcavation(Cesium, viewer, {
+          dataPath: DATA_PATH,
+          waterNormalMap: `${ASSET_PATH}/waterNormals.jpg`,
+          floorImage: solideSoilMaterial,
+          wallImage: solideSoilMaterial,
+        });
+        buttons.image.addEventListener("click", () => toggleMode("image"));
+        buttons.water.addEventListener("click", () => toggleMode("water"));
+        setStatus("Cesium 已就绪，选择一种海洋挖方模式。");
+      } catch (error) {
+        console.error(error);
+        setStatus(`初始化失败：${error && error.message ? error.message : error}`, true);
+      }
+
+      window.addEventListener("beforeunload", () => {
+        if (ocean) ocean.disable();
+        if (viewer && !viewer.isDestroyed()) viewer.destroy();
+      });
+    </script>
+  </body>
+</html>
