@@ -39,7 +39,9 @@ export default class OceanExcavation {
       floorImage: options.floorImage,
       wallImage: options.wallImage || options.floorImage,
       floorRepeat: new Cesium.Cartesian2(8, 4),
-      wallRepeat: new Cesium.Cartesian2(8, 4),
+      // WallGeometry maps each coastline ring to a normalized 0–1 texture span.
+      // Repeat the rock texture enough to keep it at a readable scale globally.
+      wallRepeat: new Cesium.Cartesian2(30, 30),
       floorShadow: "#536c6c",
       floorHighlight: "#a8b5a8",
       wallShadow: "#3f5356",
@@ -410,7 +412,7 @@ export default class OceanExcavation {
         this.entities.push(submarine);
       }
     }
-    this.addCoastWalls(regions, worldData, mask);
+    this.addCoastWalls(worldData, mask);
     viewer.scene.requestRender();
   }
 
@@ -456,64 +458,111 @@ export default class OceanExcavation {
     );
   }
 
-  addCoastWalls(regions, worldData, mask) {
+  addCoastWalls(worldData, mask) {
     const C = this.Cesium;
-    const rings = [];
+    // Country polygons include land borders, so retain only edges whose two
+    // sides sample as different classes in the rendered land mask.
+    const { width, height } = mask;
+    const pixels = mask.getContext("2d").getImageData(0, 0, width, height).data;
+    const landAt = (longitude, latitude) => {
+      const lon = ((longitude + 180) % 360 + 360) % 360 - 180;
+      const x = Math.max(0, Math.min(width - 1, Math.floor(((lon + 180) / 360) * width)));
+      const y = Math.max(0, Math.min(height - 1, Math.floor(((90 - latitude) / 180) * height)));
+      return pixels[(y * width + x) * 4] >= 128;
+    };
+    const shorelineRuns = [];
+    const addRing = (ring) => {
+      if (!ring || ring.length < 4) return;
+      const unwrapped = [[ring[0][0], ring[0][1]]];
+      for (let i = 1; i < ring.length; i++) {
+        let longitude = ring[i][0];
+        const previous = unwrapped[i - 1][0];
+        while (longitude - previous > 180) longitude -= 360;
+        while (longitude - previous < -180) longitude += 360;
+        unwrapped.push([longitude, ring[i][1]]);
+      }
+      if (unwrapped[0][0] !== unwrapped.at(-1)[0] || unwrapped[0][1] !== unwrapped.at(-1)[1]) unwrapped.push([...unwrapped[0]]);
+      let run = [];
+      let pendingGap = [];
+      for (let i = 0; i < unwrapped.length - 1; i++) {
+        const a = unwrapped[i];
+        const b = unwrapped[i + 1];
+        const midLat = (a[1] + b[1]) * 0.5;
+        const dx = (b[0] - a[0]) * Math.cos((midLat * Math.PI) / 180);
+        const dy = b[1] - a[1];
+        const length = Math.hypot(dx, dy);
+        if (length < 1e-8) continue;
+        const sampleCount = Math.max(1, Math.ceil(length / 0.04));
+        for (let sample = 0; sample <= sampleCount; sample++) {
+          const t = sample / sampleCount;
+          const longitude = a[0] + (b[0] - a[0]) * t;
+          const latitude = a[1] + (b[1] - a[1]) * t;
+          const offset = 0.18;
+          const normalLon = (-dy / length) * offset / Math.max(0.15, Math.cos((latitude * Math.PI) / 180));
+          const normalLat = (dx / length) * offset;
+          const acrossCoast = landAt(longitude + normalLon, latitude + normalLat) !== landAt(longitude - normalLon, latitude - normalLat);
+          if (acrossCoast) {
+            const last = run[run.length - 1];
+            if (pendingGap.length <= 2) run.push(...pendingGap);
+            else if (run.length >= 2) shorelineRuns.push(run);
+            run = pendingGap.length <= 2 ? run : [];
+            pendingGap = [];
+            if (!last || last[0] !== longitude || last[1] !== latitude) run.push([longitude, latitude]);
+          } else {
+            pendingGap.push([longitude, latitude]);
+            if (pendingGap.length > 2) {
+              if (run.length >= 2) shorelineRuns.push(run);
+              run = [];
+              pendingGap = [];
+            }
+          }
+        }
+      }
+      if (run.length >= 2) shorelineRuns.push(run);
+    };
+    const addPolygon = (polygon) => {
+      if (polygon.length) addRing(polygon[0]);
+    };
     worldData.features.forEach((feature) => {
       const geometry = feature.geometry;
       if (!geometry) return;
-      const polygons =
-        geometry.type === "Polygon"
-          ? [geometry.coordinates]
-          : geometry.type === "MultiPolygon"
-          ? geometry.coordinates
-          : [];
-      polygons.forEach((polygon) => {
-        if (polygon[0]) rings.push(polygon[0]);
+      if (geometry.type === "Polygon") addPolygon(geometry.coordinates);
+      if (geometry.type === "MultiPolygon") geometry.coordinates.forEach(addPolygon);
+    });
+    const uniqueRuns = new Map();
+    shorelineRuns.forEach((run) => {
+      const points = run.map(([longitude, latitude]) =>
+        `${longitude.toFixed(5)},${latitude.toFixed(5)}`
+      );
+      const forward = points.join(";");
+      const reverse = points.reverse().join(";");
+      const key = forward < reverse ? forward : reverse;
+      if (!uniqueRuns.has(key)) uniqueRuns.set(key, run);
+    });
+    const instances = [...uniqueRuns.values()].map((run) => {
+      const positions = C.Cartesian3.fromDegreesArray(run.flat());
+      return new C.GeometryInstance({
+        geometry: new C.WallGeometry({
+          positions,
+          maximumHeights: new Array(positions.length).fill(40),
+          minimumHeights: new Array(positions.length).fill(-this.options.depth),
+          vertexFormat: C.MaterialAppearance.MaterialSupport.TEXTURED.vertexFormat,
+        }),
       });
     });
-    regions.forEach(({ name, rings: seaRings }) => {
-      if (CLOSED_SEAS.has(name)) rings.push(...seaRings);
-    });
-    const instances = rings.flatMap((ring) => {
-      if (ring.length < 4) return [];
-      const stride = Math.max(1, Math.ceil(ring.length / 600));
-      const points = ring.filter(
-        (_, index) => index % stride === 0 || index === ring.length - 1
-      );
-      if (points.length < 4) return [];
-      const positions = C.Cartesian3.fromDegreesArray(points.flat());
-      return [
-        new C.GeometryInstance({
-          geometry: new C.WallGeometry({
-            positions,
-            maximumHeights: new Array(positions.length).fill(40),
-            minimumHeights: new Array(positions.length).fill(-this.options.depth),
-            vertexFormat:
-              C.MaterialAppearance.MaterialSupport.TEXTURED.vertexFormat,
-          }),
-        }),
-      ];
-    });
-    const wallImage = {
-      type: "Image",
-      uniforms: {
-        image: this.options.wallImage,
-        repeat: this.options.wallRepeat,
-      },
-    };
     const wallMaterial = this.material(
-      "ReusableOceanWall",
+      "ReusableOceanRockWall",
+      {},
+      `czm_material czm_getMaterial(czm_materialInput materialInput) { czm_material m=image; m.alpha=1.0; return m; }`,
       {
-        landMask: mask,
-        sedimentShadow: C.Color.fromCssColorString(this.options.wallShadow),
-        sedimentHighlight: C.Color.fromCssColorString(
-          this.options.wallHighlight
-        ),
-        offset: new C.Cartesian2(1.5 / mask.width, 1.5 / mask.height),
-      },
-      `uniform sampler2D landMask; uniform vec4 sedimentShadow; uniform vec4 sedimentHighlight; uniform vec2 offset; czm_material czm_getMaterial(czm_materialInput materialInput) { vec3 worldPosition=(czm_inverseView*vec4(-materialInput.positionToEyeEC,1.0)).xyz; vec3 normal=normalize(worldPosition*vec3(1.0,1.0,1.006739497)); vec2 uv=czm_ellipsoidWgs84TextureCoordinates(normal); float c=texture2D(landMask,uv).r; float e=max(max(texture2D(landMask,uv+vec2(offset.x,0.0)).r,texture2D(landMask,uv-vec2(offset.x,0.0)).r),max(texture2D(landMask,uv+vec2(0.0,offset.y)).r,texture2D(landMask,uv-vec2(0.0,offset.y)).r)); if(c>=0.5 || e<0.5) discard; czm_material m=image; float grain=dot(m.diffuse,vec3(0.2126,0.7152,0.0722)); m.diffuse=mix(sedimentShadow.rgb,sedimentHighlight.rgb,grain); m.alpha=1.0; return m; }`,
-      { image: wallImage }
+        image: {
+          type: "Image",
+          uniforms: {
+            image: this.options.wallImage,
+            repeat: this.options.wallRepeat,
+          },
+        },
+      }
     );
     if (!instances.length) return;
     const walls = new C.Primitive({

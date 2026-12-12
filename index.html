@@ -74,7 +74,7 @@
     </div>
 
     <script type="module">
-      import OceanExcavation from "./OceanExcavation/OceanExcavation.js";
+      import OceanExcavation from "./OceanExcavation/OceanExcavation.js?v=9";
       import { solideSoilMaterial } from "./OceanExcavation/assets/terrainTextures.js";
 
       const TOKEN =
@@ -139,6 +139,9 @@
           shouldAnimate: true,
         });
         viewer.scene.globe.depthTestAgainstTerrain = true;
+        const cameraController = viewer.scene.screenSpaceCameraController;
+        cameraController.enableCollisionDetection = true;
+        cameraController.minimumCollisionTerrainHeight = 0;
         viewer.camera.setView({
           destination: Cesium.Cartesian3.fromDegrees(145, 18, 22000000),
         });
@@ -146,7 +149,7 @@
           dataPath: DATA_PATH,
           waterNormalMap: `${ASSET_PATH}/waterNormals.jpg`,
           floorImage: solideSoilMaterial,
-          wallImage: solideSoilMaterial,
+          wallImage: `${ASSET_PATH}/rockWall.png`,
         });
         buttons.image.addEventListener("click", () => toggleMode("image"));
         buttons.water.addEventListener("click", () => toggleMode("water"));
