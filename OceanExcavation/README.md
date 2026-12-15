@@ -22,7 +22,9 @@ await ocean.setEnabled(true, 'water'); // 动态水面挖方
 ocean.setEnabled(false);               // 关闭并恢复地球材质
 ```
 
-`dataPath` 和 `waterNormalMap` 是部署到其他项目时最常需要调整的路径。`floorImage` 可传入调用方自己的海底贴图；深度、重复次数、沉积物明暗颜色、水面频率/振幅/动画速度和可选潜艇配置均可通过构造参数覆盖。潜艇使用 `submarine: { uri, longitude, latitude, height, scale }`，不配置则不加载。
+`dataPath` 和 `waterNormalMap` 是部署到其他项目时最常需要调整的路径。`floorImage` 可传入调用方自己的海底贴图；深度、重复次数、沉积物明暗颜色、水面频率/振幅/动画速度和可选潜艇配置均可通过构造参数覆盖。其中 `wallRepeat.x` 是侧壁贴图沿经度绕地球重复的次数（建议取整数，避免日期变更线处出现接缝），`wallRepeat.y` 是沿侧壁高度重复的次数。潜艇使用 `submarine: { uri, longitude, latitude, height, scale }`，不配置则不加载。
+
+挖方深度远大于普通地形的深度范围，宿主项目建议在创建 Viewer 后开启 `viewer.scene.logarithmicDepthBuffer = true`（示例 `index.html` 已开启），避免拉近时因深度精度不足出现几何穿透。
 
 ## 数据来源与职责
 

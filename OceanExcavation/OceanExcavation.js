@@ -39,9 +39,10 @@ export default class OceanExcavation {
       floorImage: options.floorImage,
       wallImage: options.wallImage || options.floorImage,
       floorRepeat: new Cesium.Cartesian2(8, 4),
-      // WallGeometry maps each coastline ring to a normalized 0–1 texture span.
-      // Repeat the rock texture enough to keep it at a readable scale globally.
-      wallRepeat: new Cesium.Cartesian2(30, 30),
+      // 侧壁贴图的 U 按地球经度展开（绕赤道重复 wallRepeat.x 次，建议取整数，
+      // 这样日期变更线处也能首尾相接），V 按侧壁高度重复 wallRepeat.y 次。
+      // 这样在国界处被拆分的海岸段之间贴图不会错位。
+      wallRepeat: new Cesium.Cartesian2(1300, 30),
       floorShadow: "#536c6c",
       floorHighlight: "#a8b5a8",
       wallShadow: "#3f5356",
@@ -387,8 +388,9 @@ export default class OceanExcavation {
         appearance: new C.EllipsoidSurfaceAppearance({
           material: this.waterMaterial(mask),
           aboveGround: true,
-          faceForward: false,
-          renderState: { cull: { enabled: true } },
+          faceForward: true,
+          // 双面渲染，相机下潜到水面以下时仍能看到水面而不是直接穿透。
+          renderState: { cull: { enabled: false } },
         }),
         allowPicking: false,
       });
@@ -412,7 +414,7 @@ export default class OceanExcavation {
         this.entities.push(submarine);
       }
     }
-    this.addCoastWalls(worldData, mask);
+    this.addCoastWalls(worldData);
     viewer.scene.requestRender();
   }
 
@@ -438,6 +440,16 @@ export default class OceanExcavation {
 
   waterMaterial(mask) {
     const { Cesium: C, options } = this;
+    // 视线与水面法线夹角余弦小于该值时，视线会越过海底从挖空的地球另一侧
+    // 射出；实际可见海底的范围由此阈值决定（例如 depth=600km 时约 0.42）。
+    const earthRadius = 6378137;
+    const floorRadius = Math.max(0, earthRadius - Math.max(0, options.depth));
+    const ratio = floorRadius / earthRadius;
+    const grazingStart = Math.min(
+      0.999,
+      Math.sqrt(Math.max(0, 1 - ratio * ratio))
+    );
+    const grazingEnd = Math.min(1, grazingStart + 0.3);
     const inner = {
       type: "Water",
       uniforms: {
@@ -451,83 +463,260 @@ export default class OceanExcavation {
     };
     return this.material(
       "ReusableCoastWater",
-      { landMask: mask },
-      `uniform sampler2D landMask; czm_material czm_getMaterial(czm_materialInput materialInput) { vec3 worldPosition = (czm_inverseView * vec4(-materialInput.positionToEyeEC,1.0)).xyz; vec3 normal = normalize(worldPosition * vec3(1.0,1.0,1.006739497)); vec2 uv = czm_ellipsoidWgs84TextureCoordinates(normal); if(texture2D(landMask,uv).r >= 0.5) discard; return water; }`,
+      {
+        landMask: mask,
+        grazingColor: options.waterBaseColor.withAlpha(1.0),
+        grazingStart,
+        grazingEnd,
+      },
+      `
+      uniform sampler2D landMask;
+      uniform vec4 grazingColor;
+      uniform float grazingStart;
+      uniform float grazingEnd;
+      czm_material czm_getMaterial(czm_materialInput materialInput) {
+        vec3 worldPosition = (czm_inverseView * vec4(-materialInput.positionToEyeEC, 1.0)).xyz;
+        vec3 normal = normalize(worldPosition * vec3(1.0, 1.0, 1.006739497));
+        vec2 uv = czm_ellipsoidWgs84TextureCoordinates(normal);
+        if (texture2D(landMask, uv).r >= 0.5) discard;
+        czm_material m = water;
+        // 掠射角下水面接近全透明时，会透过 60 万米的挖方空腔直接看到地球
+        // 另一侧的墙体/背面。这里按菲涅尔效应在掠射角过渡为不透明深水色，
+        // 俯视时仍保持半透明，不影响看水下。
+        float facing = abs(dot(normalize(materialInput.normalEC), normalize(materialInput.positionToEyeEC)));
+        float grazing = 1.0 - smoothstep(grazingStart, grazingEnd, facing);
+        m.alpha = mix(m.alpha, 1.0, grazing);
+        m.diffuse = mix(m.diffuse, grazingColor.rgb, grazing);
+        return m;
+      }`,
       { water: inner },
       true
     );
   }
 
-  addCoastWalls(worldData, mask) {
+  addCoastWalls(worldData) {
     const C = this.Cesium;
-    // Country polygons include land borders, so retain only edges whose two
-    // sides sample as different classes in the rendered land mask.
-    const { width, height } = mask;
-    const pixels = mask.getContext("2d").getImageData(0, 0, width, height).data;
-    const landAt = (longitude, latitude) => {
-      const lon = ((longitude + 180) % 360 + 360) % 360 - 180;
-      const x = Math.max(0, Math.min(width - 1, Math.floor(((lon + 180) / 360) * width)));
-      const y = Math.max(0, Math.min(height - 1, Math.floor(((90 - latitude) / 180) * height)));
-      return pixels[(y * width + x) * 4] >= 128;
+    // Country polygons contain both coastlines and land borders. A land border
+    // has land on both sides, while a coastline has land on one side and sea on
+    // the other, so classify whole polygon edges against the vector polygons.
+    // Sampling the low-resolution land-mask raster made the same edge flip
+    // back and forth along its length and cut the wall into thousands of tiny
+    // runs (visible breaks in the side wall); vector classification is exact
+    // and keeps each stretch of real coastline in one piece.
+    const polygons = [];
+    worldData.features.forEach((feature) => {
+      const geometry = feature.geometry;
+      if (!geometry) return;
+      const list =
+        geometry.type === "Polygon"
+          ? [geometry.coordinates]
+          : geometry.type === "MultiPolygon"
+          ? geometry.coordinates
+          : [];
+      list.forEach((polygon) => {
+        const rings = polygon
+          .map((ring) =>
+            ring.filter(
+              (point) =>
+                Array.isArray(point) &&
+                Number.isFinite(point[0]) &&
+                Number.isFinite(point[1])
+            )
+          )
+          .filter((ring) => ring.length >= 3);
+        if (!rings.length) return;
+        const bounds = {
+          minLon: Infinity,
+          maxLon: -Infinity,
+          minLat: Infinity,
+          maxLat: -Infinity,
+        };
+        rings.forEach((ring) =>
+          ring.forEach(([longitude, latitude]) => {
+            if (longitude < bounds.minLon) bounds.minLon = longitude;
+            if (longitude > bounds.maxLon) bounds.maxLon = longitude;
+            if (latitude < bounds.minLat) bounds.minLat = latitude;
+            if (latitude > bounds.maxLat) bounds.maxLat = latitude;
+          })
+        );
+        polygons.push({ rings, ...bounds });
+      });
+    });
+
+    // Uniform grid over the polygons, so each land test only inspects
+    // polygons in the same 2-degree cell.
+    const CELL = 2;
+    const COLS = 360 / CELL;
+    const ROWS = 180 / CELL;
+    const grid = new Array(COLS * ROWS);
+    polygons.forEach((polygon, index) => {
+      const x0 = Math.max(0, Math.floor((polygon.minLon + 180) / CELL));
+      const x1 = Math.min(COLS - 1, Math.floor((polygon.maxLon + 180) / CELL));
+      const y0 = Math.max(0, Math.floor((polygon.minLat + 90) / CELL));
+      const y1 = Math.min(ROWS - 1, Math.floor((polygon.maxLat + 90) / CELL));
+      for (let y = y0; y <= y1; y++) {
+        for (let x = x0; x <= x1; x++) {
+          const cell = grid[y * COLS + x];
+          if (cell) cell.push(index);
+          else grid[y * COLS + x] = [index];
+        }
+      }
+    });
+    const insidePolygon = (polygon, longitude, latitude) => {
+      if (
+        longitude < polygon.minLon ||
+        longitude > polygon.maxLon ||
+        latitude < polygon.minLat ||
+        latitude > polygon.maxLat
+      )
+        return false;
+      let inside = false;
+      polygon.rings.forEach((ring) => {
+        for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) {
+          const xi = ring[i][0];
+          const yi = ring[i][1];
+          const xj = ring[j][0];
+          const yj = ring[j][1];
+          if (
+            yi > latitude !== yj > latitude &&
+            longitude < ((xj - xi) * (latitude - yi)) / (yj - yi) + xi
+          ) {
+            inside = !inside;
+          }
+        }
+      });
+      return inside;
     };
+    const isLand = (longitude, latitude) => {
+      if (latitude > 90 || latitude < -90) return false;
+      const lon = (((longitude + 180) % 360) + 360) % 360 - 180;
+      const x = Math.min(
+        COLS - 1,
+        Math.max(0, Math.floor((lon + 180) / CELL))
+      );
+      const y = Math.min(
+        ROWS - 1,
+        Math.max(0, Math.floor((latitude + 90) / CELL))
+      );
+      const cell = grid[y * COLS + x];
+      if (!cell) return false;
+      for (let i = 0; i < cell.length; i++) {
+        if (insidePolygon(polygons[cell[i]], lon, latitude)) return true;
+      }
+      return false;
+    };
+    // 0.002 度约 200 米：足以跨出边线，又不会越过狭窄的海岬和海峡。
+    const coastOffset = 0.002;
+    const isCoastEdge = (a, b) => {
+      const midLatitude = (a[1] + b[1]) * 0.5;
+      const dx = (b[0] - a[0]) * Math.cos((midLatitude * Math.PI) / 180);
+      const dy = b[1] - a[1];
+      const length = Math.hypot(dx, dy);
+      if (length < 1e-9) return false;
+      const samples = Math.max(3, Math.min(16, Math.ceil(length / 0.15)));
+      let coast = 0;
+      for (let sample = 0; sample < samples; sample++) {
+        const t = (sample + 0.5) / samples;
+        const longitude = a[0] + (b[0] - a[0]) * t;
+        const latitude = a[1] + (b[1] - a[1]) * t;
+        const cosLat = Math.max(0.15, Math.cos((latitude * Math.PI) / 180));
+        const normalLon = -dy / length / cosLat;
+        const normalLat = dx / length;
+        const plus = isLand(
+          longitude + normalLon * coastOffset,
+          latitude + normalLat * coastOffset
+        );
+        const minus = isLand(
+          longitude - normalLon * coastOffset,
+          latitude - normalLat * coastOffset
+        );
+        if (plus !== minus) coast++;
+      }
+      return coast * 2 > samples;
+    };
+
     const shorelineRuns = [];
     const addRing = (ring) => {
       if (!ring || ring.length < 4) return;
-      const unwrapped = [[ring[0][0], ring[0][1]]];
-      for (let i = 1; i < ring.length; i++) {
-        let longitude = ring[i][0];
-        const previous = unwrapped[i - 1][0];
-        while (longitude - previous > 180) longitude -= 360;
-        while (longitude - previous < -180) longitude += 360;
-        unwrapped.push([longitude, ring[i][1]]);
+      const points = [];
+      ring.forEach((point) => {
+        if (
+          !Array.isArray(point) ||
+          !Number.isFinite(point[0]) ||
+          !Number.isFinite(point[1])
+        )
+          return;
+        let longitude = point[0];
+        const latitude = point[1];
+        const previous = points[points.length - 1];
+        if (previous) {
+          while (longitude - previous[0] > 180) longitude -= 360;
+          while (longitude - previous[0] < -180) longitude += 360;
+          if (previous[0] === longitude && previous[1] === latitude) return;
+        }
+        points.push([longitude, latitude]);
+      });
+      if (points.length < 4) return;
+      const first = points[0];
+      const last = points[points.length - 1];
+      if (first[1] !== last[1] || Math.abs(first[0] - last[0]) > 1e-9) {
+        let longitude = first[0];
+        while (longitude - last[0] > 180) longitude -= 360;
+        while (longitude - last[0] < -180) longitude += 360;
+        points.push([longitude, first[1]]);
       }
-      if (unwrapped[0][0] !== unwrapped.at(-1)[0] || unwrapped[0][1] !== unwrapped.at(-1)[1]) unwrapped.push([...unwrapped[0]]);
+      const edgeCount = points.length - 1;
+      if (edgeCount < 3) return;
+      const coast = new Array(edgeCount);
+      let coastEdges = 0;
+      for (let i = 0; i < edgeCount; i++) {
+        coast[i] = isCoastEdge(points[i], points[i + 1]);
+        if (coast[i]) coastEdges++;
+      }
+      if (!coastEdges) return;
+      if (coastEdges === edgeCount) {
+        shorelineRuns.push(points.slice());
+        return;
+      }
+      // Start right after a non-coast edge so a coastal run that crosses the
+      // ring's arbitrary start/end vertex is still emitted as one piece.
+      const startEdge = coast.indexOf(false);
+      const vertices = [];
+      for (let k = 0; k <= edgeCount; k++) {
+        const source = points[(startEdge + 1 + k) % edgeCount];
+        let longitude = source[0];
+        const latitude = source[1];
+        const previous = vertices[vertices.length - 1];
+        if (previous) {
+          while (longitude - previous[0] > 180) longitude -= 360;
+          while (longitude - previous[0] < -180) longitude += 360;
+        }
+        vertices.push([longitude, latitude]);
+      }
       let run = [];
-      let pendingGap = [];
-      for (let i = 0; i < unwrapped.length - 1; i++) {
-        const a = unwrapped[i];
-        const b = unwrapped[i + 1];
-        const midLat = (a[1] + b[1]) * 0.5;
-        const dx = (b[0] - a[0]) * Math.cos((midLat * Math.PI) / 180);
-        const dy = b[1] - a[1];
-        const length = Math.hypot(dx, dy);
-        if (length < 1e-8) continue;
-        const sampleCount = Math.max(1, Math.ceil(length / 0.04));
-        for (let sample = 0; sample <= sampleCount; sample++) {
-          const t = sample / sampleCount;
-          const longitude = a[0] + (b[0] - a[0]) * t;
-          const latitude = a[1] + (b[1] - a[1]) * t;
-          const offset = 0.18;
-          const normalLon = (-dy / length) * offset / Math.max(0.15, Math.cos((latitude * Math.PI) / 180));
-          const normalLat = (dx / length) * offset;
-          const acrossCoast = landAt(longitude + normalLon, latitude + normalLat) !== landAt(longitude - normalLon, latitude - normalLat);
-          if (acrossCoast) {
-            const last = run[run.length - 1];
-            if (pendingGap.length <= 2) run.push(...pendingGap);
-            else if (run.length >= 2) shorelineRuns.push(run);
-            run = pendingGap.length <= 2 ? run : [];
-            pendingGap = [];
-            if (!last || last[0] !== longitude || last[1] !== latitude) run.push([longitude, latitude]);
-          } else {
-            pendingGap.push([longitude, latitude]);
-            if (pendingGap.length > 2) {
-              if (run.length >= 2) shorelineRuns.push(run);
-              run = [];
-              pendingGap = [];
-            }
-          }
+      for (let k = 0; k < edgeCount; k++) {
+        if (coast[(startEdge + 1 + k) % edgeCount]) {
+          if (!run.length) run.push(vertices[k]);
+          run.push(vertices[k + 1]);
+        } else {
+          if (run.length >= 2) shorelineRuns.push(run);
+          run = [];
         }
       }
       if (run.length >= 2) shorelineRuns.push(run);
     };
-    const addPolygon = (polygon) => {
-      if (polygon.length) addRing(polygon[0]);
-    };
     worldData.features.forEach((feature) => {
       const geometry = feature.geometry;
       if (!geometry) return;
-      if (geometry.type === "Polygon") addPolygon(geometry.coordinates);
-      if (geometry.type === "MultiPolygon") geometry.coordinates.forEach(addPolygon);
+      const list =
+        geometry.type === "Polygon"
+          ? [geometry.coordinates]
+          : geometry.type === "MultiPolygon"
+          ? geometry.coordinates
+          : [];
+      list.forEach((polygon) => {
+        if (polygon.length) addRing(polygon[0]);
+      });
     });
     const uniqueRuns = new Map();
     shorelineRuns.forEach((run) => {
@@ -550,21 +739,31 @@ export default class OceanExcavation {
         }),
       });
     });
+    if (!instances.length) return;
     const wallMaterial = this.material(
       "ReusableOceanRockWall",
-      {},
-      `czm_material czm_getMaterial(czm_materialInput materialInput) { czm_material m=image; m.alpha=1.0; return m; }`,
       {
-        image: {
-          type: "Image",
-          uniforms: {
-            image: this.options.wallImage,
-            repeat: this.options.wallRepeat,
-          },
-        },
-      }
+        wallImage: this.options.wallImage,
+        wallRepeat: this.options.wallRepeat,
+      },
+      `
+      uniform sampler2D wallImage;
+      uniform vec2 wallRepeat;
+      czm_material czm_getMaterial(czm_materialInput materialInput) {
+        czm_material material = czm_getDefaultMaterial(materialInput);
+        vec3 worldPosition = (czm_inverseView * vec4(-materialInput.positionToEyeEC, 1.0)).xyz;
+        // WallGeometry gives every wall the same normalized 0-1 U span, so
+        // separate runs would restart the texture and leave visible seams.
+        // Use world longitude for U instead; it stays continuous across runs
+        // and around the globe as long as wallRepeat.x is a whole number.
+        float longitude = atan(worldPosition.y, worldPosition.x) / (2.0 * czm_pi) + 0.5;
+        vec2 uv = vec2(longitude * wallRepeat.x, materialInput.st.y * wallRepeat.y);
+        vec4 color = texture2D(wallImage, fract(uv));
+        material.diffuse = color.rgb;
+        material.alpha = 1.0;
+        return material;
+      }`
     );
-    if (!instances.length) return;
     const walls = new C.Primitive({
       geometryInstances: instances,
       appearance: new C.MaterialAppearance({

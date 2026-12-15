@@ -74,7 +74,7 @@
     </div>
 
     <script type="module">
-      import OceanExcavation from "./OceanExcavation/OceanExcavation.js?v=9";
+      import OceanExcavation from "./OceanExcavation/OceanExcavation.js?v=11";
       import { solideSoilMaterial } from "./OceanExcavation/assets/terrainTextures.js";
 
       const TOKEN =
@@ -138,6 +138,9 @@
           selectionIndicator: false,
           shouldAnimate: true,
         });
+        // 挖方深度达数百公里，普通深度缓冲精度不足，开启对数深度缓冲避免
+        // 拉近后远侧几何/水面穿透近侧几何。
+        viewer.scene.logarithmicDepthBuffer = true;
         viewer.scene.globe.depthTestAgainstTerrain = true;
         const cameraController = viewer.scene.screenSpaceCameraController;
         cameraController.enableCollisionDetection = true;
